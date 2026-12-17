@@ -60,6 +60,12 @@ function normalizeInteger(value: unknown, range: { min: number; max: number }, f
   return clampInteger(parsed, range.min, range.max)
 }
 
+/** Normalize an arbitrary scope value (`"all"` / `"project"`, trimmed and case-insensitive). */
+export function normalizeScope(value: unknown): WaterlineScope {
+  const scopeText = typeof value === "string" ? value.trim().toLowerCase() : ""
+  return scopeText === "all" || scopeText === "project" ? scopeText : DEFAULT_SETTINGS.defaultScope
+}
+
 /**
  * Coerce arbitrary input (e.g. `context.options` or a hand-edited storage file) into a
  * complete, valid `WaterlineSettings`:
@@ -73,8 +79,7 @@ export function normalizeSettings(raw: unknown): WaterlineSettings {
   const source: Record<string, unknown> =
     raw !== null && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {}
 
-  const scopeText = typeof source.defaultScope === "string" ? source.defaultScope.trim().toLowerCase() : ""
-  const defaultScope: WaterlineScope = scopeText === "all" || scopeText === "project" ? scopeText : DEFAULT_SETTINGS.defaultScope
+  const defaultScope = normalizeScope(source.defaultScope)
 
   const unpinnedLimit = normalizeInteger(source.unpinnedLimit, SETTINGS_LIMITS.unpinnedLimit, DEFAULT_SETTINGS.unpinnedLimit)
   const barCells = normalizeInteger(source.barCells, SETTINGS_LIMITS.barCells, DEFAULT_SETTINGS.barCells)
@@ -259,6 +264,52 @@ export function selectLatestUsage(input: LatestWaterInput): LatestUsage | undefi
   return usage
 }
 
+/**
+ * Stateful scan over newest-first mixed message pages, mirroring `pickLastAssistantWithUsage`
+ * without relying on timestamps: walk messages newer→older, skip everything up to and
+ * including the revert boundary (when set), then stop at the first relevant message:
+ * - the newest assistant with `tokens` defined wins (tokens <= 0 means no water);
+ * - a completed compaction encountered first means no assistant follows it, so no water;
+ * - running/failed compactions and assistants without tokens are skipped.
+ * Order within a page resolves equal timestamps exactly like the native chronological list.
+ */
+export type UsageScanState = {
+  readonly boundaryID?: string
+  readonly boundarySeen: boolean
+  readonly done: boolean
+  readonly usage?: LatestUsage
+}
+
+export function startUsageScan(boundaryID?: string | null): UsageScanState {
+  const id = typeof boundaryID === "string" && boundaryID.length > 0 ? boundaryID : undefined
+  return { boundaryID: id, boundarySeen: id === undefined, done: false }
+}
+
+export function scanUsagePage(state: UsageScanState, messages: readonly WaterMessageLike[]): UsageScanState {
+  if (state.done) return state
+  let boundarySeen = state.boundarySeen
+  for (const message of messages) {
+    if (!boundarySeen) {
+      if (message.id === state.boundaryID) boundarySeen = true
+      continue
+    }
+    if (message.type === "compaction") {
+      if (message.status === "completed") return { boundaryID: state.boundaryID, boundarySeen, done: true }
+      continue
+    }
+    if (message.type !== "assistant") continue
+    if (message.tokens === undefined || message.tokens === null) continue
+    const tokens = contextTokens(message.tokens)
+    if (tokens <= 0) return { boundaryID: state.boundaryID, boundarySeen, done: true }
+    const usage: LatestUsage = { tokens }
+    if (message.model) usage.model = message.model
+    const created = finiteNumber(message.time?.created)
+    if (created !== undefined) usage.created = created
+    return { boundaryID: state.boundaryID, boundarySeen, done: true, usage }
+  }
+  return { boundaryID: state.boundaryID, boundarySeen, done: false }
+}
+
 export type WaterFromLatestInput = LatestWaterInput & {
   modelLimit?: number | null
 }
@@ -377,6 +428,8 @@ export type BuildRowsResult = {
   totalCount: number
   pinnedCount: number
   hiddenCount: number
+  /** True when collapsing would actually hide at least one unpinned row. */
+  collapsible: boolean
 }
 
 type Entry = {
@@ -485,19 +538,15 @@ export function buildRows(input: BuildRowsInput): BuildRowsResult {
   const limitValue = input.unpinnedLimit === undefined ? UNPINNED_LIMIT : Math.floor(input.unpinnedLimit)
   const limit = Number.isFinite(limitValue) ? Math.max(0, limitValue) : UNPINNED_LIMIT
 
-  let visibleUnpinned: Entry[]
-  let hiddenCount: number
-  if (input.expanded) {
-    visibleUnpinned = unpinned
-    hiddenCount = 0
-  } else {
-    visibleUnpinned = unpinned.slice(0, limit)
-    if (currentID && !visibleUnpinned.some((entry) => entry.id === currentID)) {
-      const currentEntry = unpinned.find((entry) => entry.id === currentID)
-      if (currentEntry) visibleUnpinned = [...visibleUnpinned, currentEntry]
-    }
-    hiddenCount = unpinned.length - visibleUnpinned.length
+  let collapsedVisible = unpinned.slice(0, limit)
+  if (currentID && !collapsedVisible.some((entry) => entry.id === currentID)) {
+    const currentEntry = unpinned.find((entry) => entry.id === currentID)
+    if (currentEntry) collapsedVisible = [...collapsedVisible, currentEntry]
   }
+  const hiddenWhenCollapsed = unpinned.length - collapsedVisible.length
+
+  const visibleUnpinned = input.expanded ? unpinned : collapsedVisible
+  const hiddenCount = input.expanded ? 0 : hiddenWhenCollapsed
 
   const rows = [...pinned, ...visibleUnpinned].map((entry) => toRow(entry, currentID, input.isRunning))
   return {
@@ -505,6 +554,7 @@ export function buildRows(input: BuildRowsInput): BuildRowsResult {
     totalCount: scoped.length,
     pinnedCount: pinned.length,
     hiddenCount,
+    collapsible: hiddenWhenCollapsed > 0,
   }
 }
 

@@ -7,7 +7,8 @@ import {
   mapWithConcurrency,
   missingPinnedIDs,
   percentFromLimit,
-  selectLatestUsage,
+  scanUsagePage,
+  startUsageScan,
   type ModelLimitLike,
   type ModelRefLike,
   type WaterValue,
@@ -37,12 +38,10 @@ export function clampSessionLimit(limit: unknown): number {
 export const WATER_CONCURRENCY = 6
 const PINNED_FETCH_CONCURRENCY = 4
 
-const ASSISTANT_PAGE_LIMIT = 4
-const COMPACTION_PAGE_LIMIT = 3
-// Revert boundaries are rare: correctness matters more than a couple of extra pages.
-const REVERT_FIRST_PAGE_LIMIT = 20
-const REVERT_PAGE_LIMIT = 25
-const REVERT_MAX_PAGES = 6
+/** Messages per page while scanning newest-first; scanning stops at the first decisive message. */
+const MESSAGE_PAGE_LIMIT = 30
+/** An empty but successfully resolved model list is cached briefly so it can recover later. */
+const EMPTY_MODEL_CACHE_TTL_MS = 30_000
 
 export type WaterSessionRef = {
   id: string
@@ -71,6 +70,7 @@ export async function fetchSessionByID(
  * page (older than the newest `limit` root sessions, or outside the limit).
  * `parentID: null` makes the API filter to root sessions server-side (sent as `parentID=null`);
  * without it the newest entries include subagent child sessions, leaving far fewer roots.
+ * `archived: false` keeps archived sessions from consuming page slots server-side.
  * Missing pinned sessions that cannot be fetched are silently ignored.
  */
 export async function fetchRootSessions(
@@ -82,6 +82,7 @@ export async function fetchRootSessions(
     limit: clampSessionLimit(limit),
     order: "desc",
     parentID: ROOT_SESSION_PARENT_FILTER,
+    archived: false,
   })
   const listed: RootSession[] = Array.isArray(response?.data) ? response.data : []
   const roots = listed.filter((session) => isRootSession(session))
@@ -124,45 +125,63 @@ export type ModelLimits = {
  * 1. `context.data.location.model.list(location)` (already synced reactive store);
  * 2. `context.data.location.model.sync(location)` then list again;
  * 3. fallback `context.client.model.list({ location: { directory } })`.
- * Concurrent loads for one directory share a single in-flight promise.
+ * Concurrent loads for one directory share a single in-flight promise. Non-empty
+ * results are cached for the plugin lifetime; a resolved empty list is cached only
+ * briefly, and a total failure is not cached so it is retried on the next lookup.
  */
 export function createModelLimits(context: Pick<Context, "client" | "data">): ModelLimits {
-  const cache = new Map<string, ModelInfo[]>()
+  type CacheEntry = { models: ModelInfo[]; expiresAt?: number }
+  const cache = new Map<string, CacheEntry>()
   const inflight = new Map<string, Promise<ModelInfo[]>>()
 
-  async function fetchModels(directory: string): Promise<ModelInfo[]> {
+  function readCache(directory: string): ModelInfo[] | undefined {
+    const entry = cache.get(directory)
+    if (!entry) return undefined
+    if (entry.expiresAt !== undefined && entry.expiresAt <= Date.now()) {
+      cache.delete(directory)
+      return undefined
+    }
+    return entry.models
+  }
+
+  function writeCache(directory: string, models: ModelInfo[]): void {
+    if (models.length > 0) cache.set(directory, { models })
+    else cache.set(directory, { models, expiresAt: Date.now() + EMPTY_MODEL_CACHE_TTL_MS })
+  }
+
+  async function fetchModels(directory: string): Promise<{ models: ModelInfo[]; resolved: boolean }> {
     const location = { directory }
     try {
       const existing = context.data.location.model.list(location)
-      if (existing && existing.length > 0) return existing
+      if (existing && existing.length > 0) return { models: existing, resolved: true }
     } catch (error) {
       console.error("[session-waterline] failed to read the model cache", error)
     }
     try {
       await context.data.location.model.sync(location)
       const synced = context.data.location.model.list(location)
-      if (synced && synced.length > 0) return synced
+      if (synced && synced.length > 0) return { models: synced, resolved: true }
     } catch (error) {
       console.error("[session-waterline] failed to sync the model list", error)
     }
     try {
       const response = await context.client.model.list({ location: { directory } })
-      if (Array.isArray(response?.data)) return response.data
+      if (Array.isArray(response?.data)) return { models: response.data, resolved: true }
     } catch (error) {
       console.error("[session-waterline] failed to fetch the model list", error)
     }
-    return []
+    return { models: [], resolved: false }
   }
 
   async function load(directory: string): Promise<ModelInfo[]> {
-    const cached = cache.get(directory)
-    if (cached && cached.length > 0) return cached
+    const cached = readCache(directory)
+    if (cached) return cached
     const pending = inflight.get(directory)
     if (pending) return pending
     const task = fetchModels(directory).then(
-      (models) => {
+      ({ models, resolved }) => {
         inflight.delete(directory)
-        if (models.length > 0) cache.set(directory, models)
+        if (resolved) writeCache(directory, models)
         return models
       },
       (error) => {
@@ -177,11 +196,11 @@ export function createModelLimits(context: Pick<Context, "client" | "data">): Mo
   return {
     load,
     peek(directory) {
-      return cache.get(directory)
+      return readCache(directory)
     },
     async limitFor(model, directory) {
       if (!model || !model.providerID || !model.id || !directory) return undefined
-      const cached = cache.get(directory)
+      const cached = readCache(directory)
       if (cached) return findModelLimit(cached as ModelLimitLike[], model)
       const models = await load(directory)
       return findModelLimit(models as ModelLimitLike[], model)
@@ -204,76 +223,31 @@ type MessagePage = { data: SessionMessage[]; next?: string }
 
 async function fetchMessagePage(
   client: Client,
-  input: { sessionID: string; type: "assistant" | "compaction"; limit: number; cursor?: string },
+  input: { sessionID: string; limit: number; cursor?: string },
 ): Promise<MessagePage> {
+  // The API rejects `cursor` combined with `order`; the cursor already encodes order/direction.
   const response = await client.message.list({
     sessionID: input.sessionID,
-    type: input.type,
     limit: input.limit,
-    order: "desc",
-    ...(input.cursor ? { cursor: input.cursor } : {}),
+    ...(input.cursor ? { cursor: input.cursor } : { order: "desc" }),
   })
   const data: SessionMessage[] = Array.isArray(response?.data) ? response.data : []
   const next = response?.cursor?.next
   return next ? { data, next } : { data }
 }
 
-async function collectMessagePages(
-  client: Client,
-  sessionID: string,
-  type: "assistant" | "compaction",
-  done: (messages: readonly SessionMessage[]) => boolean,
-): Promise<SessionMessage[]> {
-  const collected: SessionMessage[] = []
-  let cursor: string | undefined
-  for (let page = 0; page < REVERT_MAX_PAGES; page++) {
-    const result = await fetchMessagePage(client, {
-      sessionID,
-      type,
-      limit: page === 0 ? REVERT_FIRST_PAGE_LIMIT : REVERT_PAGE_LIMIT,
-      cursor,
-    })
-    collected.push(...result.data)
-    if (done(collected)) break
-    if (!result.next || result.data.length === 0) break
-    cursor = result.next
-  }
-  return collected
-}
-
-function createdTime(message: SessionMessage | undefined): number | undefined {
-  const created = message?.time?.created
-  return typeof created === "number" && Number.isFinite(created) ? created : undefined
-}
-
-/**
- * Resolve the revert boundary timestamp. Returns `{ ok: false }` when the boundary
- * message cannot be read: in that case we prefer showing no water over showing
- * pre-revert water.
- */
-async function resolveBoundary(
-  client: Client,
-  sessionID: string,
-  messageID: string,
-): Promise<{ ok: true; createdAt: number } | { ok: false }> {
-  try {
-    const message = await client.session.message.get({ sessionID, messageID })
-    const createdAt = createdTime(message as SessionMessage | undefined)
-    if (createdAt === undefined) return { ok: false }
-    return { ok: true, createdAt }
-  } catch {
-    return { ok: false }
-  }
-}
-
 /**
  * Compute the water value for one session using the same formula as the native
  * sidebar (`contextUsage` / `lastAssistantWithUsage`):
- * - newest assistant message with `tokens` defined, strictly newer than the newest
- *   completed compaction, and strictly before the revert boundary (when staged);
+ * - newest assistant message with `tokens` defined, newer than the newest completed
+ *   compaction, and before the revert boundary (exclusive, matched by message id);
  * - tokens = input + output + reasoning + cache.read + cache.write;
  * - model limit from the assistant's `model` ref resolved via the per-directory cache;
  * - percent = Math.round(tokens / limit * 100), undefined without a usable limit.
+ *
+ * Scans newest-first pages of mixed messages so message order (not timestamps)
+ * decides compaction/boundary ordering, and keeps paging until the first decisive
+ * message (or the end of history) instead of stopping at a fixed recent window.
  */
 export async function fetchWater(
   context: Pick<Context, "client">,
@@ -281,47 +255,19 @@ export async function fetchWater(
   models: Pick<ModelLimits, "limitFor">,
 ): Promise<WaterValue | undefined> {
   const client = context.client
-  let assistants: SessionMessage[] = []
-  let compactions: SessionMessage[] = []
-  let boundaryCreatedAt: number | undefined
-
   const boundaryID = session.revert?.messageID
-  if (boundaryID) {
-    const boundary = await resolveBoundary(client, session.id, boundaryID)
-    if (!boundary.ok) return undefined
-    boundaryCreatedAt = boundary.createdAt
-    const cutoff = boundary.createdAt
-    const olderThanBoundary = (message: SessionMessage): boolean => {
-      const created = createdTime(message)
-      return created !== undefined && created < cutoff
-    }
-    const [assistantPages, compactionPages] = await Promise.all([
-      collectMessagePages(client, session.id, "assistant", (messages) =>
-        messages.some(
-          (message) =>
-            message.type === "assistant" && message.tokens !== undefined && message.tokens !== null && olderThanBoundary(message),
-        ),
-      ),
-      collectMessagePages(client, session.id, "compaction", (messages) =>
-        messages.some((message) => message.type === "compaction" && message.status === "completed" && olderThanBoundary(message)),
-      ),
-    ])
-    assistants = assistantPages
-    compactions = compactionPages
-  } else {
-    const [assistantPage, compactionPage] = await Promise.all([
-      fetchMessagePage(client, { sessionID: session.id, type: "assistant", limit: ASSISTANT_PAGE_LIMIT }),
-      fetchMessagePage(client, { sessionID: session.id, type: "compaction", limit: COMPACTION_PAGE_LIMIT }),
-    ])
-    assistants = assistantPage.data
-    compactions = compactionPage.data
+  let scan = startUsageScan(boundaryID)
+  let cursor: string | undefined
+  const seenCursors = new Set<string>()
+  while (!scan.done) {
+    const page = await fetchMessagePage(client, { sessionID: session.id, limit: MESSAGE_PAGE_LIMIT, cursor })
+    scan = scanUsagePage(scan, page.data)
+    if (scan.done || page.data.length === 0 || !page.next || seenCursors.has(page.next)) break
+    seenCursors.add(page.next)
+    cursor = page.next
   }
 
-  const usage = selectLatestUsage({
-    assistants,
-    compactions,
-    boundaryCreatedAt,
-  })
+  const usage = scan.done ? scan.usage : undefined
   if (!usage) return undefined
 
   const directory = session.location?.directory

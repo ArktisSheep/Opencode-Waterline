@@ -56,27 +56,24 @@ async function mapPool(items, limit, worker) {
   return results
 }
 
-async function listMessages(sessionID, type, limit, cursor) {
-  const response = await api([
-    "session.message.list",
-    ...paramArgs({ sessionID, type, limit, order: "desc", cursor }),
-  ])
-  const data = Array.isArray(response?.data) ? response.data : []
-  const next = response?.cursor?.next
-  return next ? { data, next } : { data }
-}
-
-async function collectMessages(sessionID, type, done) {
-  const collected = []
+async function scanMessages(logic, sessionID, boundaryID) {
+  const pageLimit = 30
+  let scan = logic.startUsageScan(boundaryID)
   let cursor
-  for (let page = 0; page < 6; page++) {
-    const result = await listMessages(sessionID, type, page === 0 ? 20 : 25, cursor)
-    collected.push(...result.data)
-    if (done(collected)) break
-    if (!result.next || result.data.length === 0) break
-    cursor = result.next
+  const seen = new Set()
+  while (!scan.done) {
+    const response = await api([
+      "session.message.list",
+      ...paramArgs({ sessionID, limit: pageLimit, ...(cursor ? { cursor } : { order: "desc" }) }),
+    ])
+    const page = Array.isArray(response?.data) ? response.data : []
+    scan = logic.scanUsagePage(scan, page)
+    const next = response?.cursor?.next
+    if (scan.done || page.length === 0 || !next || seen.has(next)) break
+    seen.add(next)
+    cursor = next
   }
-  return collected
+  return { usage: scan.done ? scan.usage : undefined, done: scan.done, boundarySeen: scan.boundarySeen }
 }
 
 async function main() {
@@ -87,7 +84,10 @@ async function main() {
   // `parentID=null` (literal string, matching the client SDK's encoding of `null`) makes the
   // API return root sessions only; without it the newest 100 entries are mostly subagent
   // child sessions and many older root sessions are missing from the list.
-  const listResponse = await api(["session.list", ...paramArgs({ limit: 100, order: "desc", parentID: "null" })])
+  const listResponse = await api([
+    "session.list",
+    ...paramArgs({ limit: 100, order: "desc", parentID: "null", archived: false }),
+  ])
   const listed = Array.isArray(listResponse?.data) ? listResponse.data : []
   const roots = listed.filter((session) => logic.isRootSession(session))
 
@@ -95,45 +95,7 @@ async function main() {
   const models = Array.isArray(modelResponse?.data) ? modelResponse.data : []
 
   async function waterFor(session) {
-    let assistants = []
-    let compactions = []
-    let boundaryCreatedAt
-
-    const boundaryID = session.revert?.messageID
-    if (boundaryID) {
-      let boundary
-      try {
-        boundary = await api(["session.message.get", ...paramArgs({ sessionID: session.id, messageID: boundaryID })])
-      } catch {
-        return undefined
-      }
-      const createdAt = boundary?.time?.created
-      if (typeof createdAt !== "number" || !Number.isFinite(createdAt)) return undefined
-      boundaryCreatedAt = createdAt
-      const olderThanBoundary = (message) => {
-        const created = message?.time?.created
-        return typeof created === "number" && Number.isFinite(created) && created < createdAt
-      }
-      const [assistantPages, compactionPages] = await Promise.all([
-        collectMessages(session.id, "assistant", (messages) =>
-          messages.some((m) => m.type === "assistant" && m.tokens != null && olderThanBoundary(m)),
-        ),
-        collectMessages(session.id, "compaction", (messages) =>
-          messages.some((m) => m.type === "compaction" && m.status === "completed" && olderThanBoundary(m)),
-        ),
-      ])
-      assistants = assistantPages
-      compactions = compactionPages
-    } else {
-      const [assistantPage, compactionPage] = await Promise.all([
-        listMessages(session.id, "assistant", 4),
-        listMessages(session.id, "compaction", 3),
-      ])
-      assistants = assistantPage.data
-      compactions = compactionPage.data
-    }
-
-    const usage = logic.selectLatestUsage({ assistants, compactions, boundaryCreatedAt })
+    const { usage } = await scanMessages(logic, session.id, session.revert?.messageID)
     if (!usage) return undefined
     const directory = session.location?.directory
     const modelLimit = directory ? logic.findModelLimit(models, usage.model) : undefined

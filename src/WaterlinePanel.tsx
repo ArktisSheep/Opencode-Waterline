@@ -227,11 +227,7 @@ export function WaterlinePanel(props: WaterlinePanelProps) {
   })
 
   // Pinned rows are always visible, so collapsing only ever hides unpinned rows beyond the limit.
-  const unpinnedLimit = () => {
-    const value = props.unpinnedLimit
-    return Number.isFinite(value) ? Math.max(0, Math.floor(value)) : 0
-  }
-  const canCollapse = createMemo(() => props.expanded && props.totalCount - props.pinnedCount > unpinnedLimit())
+  const canCollapse = createMemo(() => props.expanded && props.canCollapse)
 
   const footerLabel = createMemo(() => {
     if (canCollapse()) return "Collapse"

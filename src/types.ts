@@ -50,13 +50,14 @@ export type WaterlinePanelProps = {
   pinnedCount: number
   /** Unpinned sessions hidden by the collapsed "top N" limit. */
   hiddenCount: number
+  /** True when collapsing would actually hide at least one unpinned row. */
+  canCollapse: boolean
   scope: WaterlineScope
   collapsed: boolean
   expanded: boolean
   loading: boolean
   error?: string
   /** Settings-driven display parameters. */
-  unpinnedLimit: number
   warnPercent: number
   dangerPercent: number
   barCells: number

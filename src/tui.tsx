@@ -20,6 +20,7 @@ import {
   contextTokens,
   isRootSession,
   mapWithConcurrency,
+  normalizeScope,
   normalizeSettings,
   parseIntegerInput,
   percentFromLimit,
@@ -119,30 +120,58 @@ function createSettingsDialog(context: Context, stores: SettingsStores) {
     return normalizeSettings({ ...stores.settings })
   }
 
+  const SETTING_KEYS: readonly (keyof WaterlineSettings)[] = [
+    "defaultScope",
+    "unpinnedLimit",
+    "warnPercent",
+    "dangerPercent",
+    "barCells",
+    "maxSessions",
+    "pollIntervalMs",
+  ]
+
+  function assignSettings(draft: WaterlineSettings, source: WaterlineSettings): void {
+    draft.defaultScope = source.defaultScope
+    draft.unpinnedLimit = source.unpinnedLimit
+    draft.warnPercent = source.warnPercent
+    draft.dangerPercent = source.dangerPercent
+    draft.barCells = source.barCells
+    draft.maxSessions = source.maxSessions
+    draft.pollIntervalMs = source.pollIntervalMs
+  }
+
   async function writeSettings(apply: (next: WaterlineSettings) => void): Promise<boolean> {
+    const previous = currentSettings()
+    const next = currentSettings()
+    apply(next)
+    // Persist the fully normalized result so the storage file always stays valid.
+    const final = normalizeSettings(next)
     try {
       await stores.updateSettings((draft) => {
-        const next = normalizeSettings({ ...draft })
-        apply(next)
-        // Persist the fully normalized result so the storage file always stays valid.
-        const final = normalizeSettings(next)
-        draft.defaultScope = final.defaultScope
-        draft.unpinnedLimit = final.unpinnedLimit
-        draft.warnPercent = final.warnPercent
-        draft.dangerPercent = final.dangerPercent
-        draft.barCells = final.barCells
-        draft.maxSessions = final.maxSessions
-        draft.pollIntervalMs = final.pollIntervalMs
+        assignSettings(draft, final)
       })
       return true
     } catch (error) {
       console.error("[session-waterline] failed to save settings", error)
       toastError("Failed to save settings. Please try again.")
+      // Roll back the optimistic store update, but only fields that still hold the failed value.
+      try {
+        await stores.updateSettings((draft) => {
+          for (const key of SETTING_KEYS) {
+            if (draft[key] === final[key] && previous[key] !== final[key]) {
+              ;(draft as Record<string, unknown>)[key] = previous[key]
+            }
+          }
+        })
+      } catch (rollbackError) {
+        console.error("[session-waterline] failed to roll back settings", rollbackError)
+      }
       return false
     }
   }
 
   async function writeScope(scope: WaterlineScope): Promise<boolean> {
+    const previous = normalizeScope(stores.view.scope)
     try {
       await stores.updateView((draft) => {
         draft.scope = scope
@@ -151,6 +180,13 @@ function createSettingsDialog(context: Context, stores: SettingsStores) {
     } catch (error) {
       console.error("[session-waterline] failed to save scope", error)
       toastError("Failed to save scope. Please try again.")
+      try {
+        await stores.updateView((draft) => {
+          if (normalizeScope(draft.scope) === scope && previous !== scope) draft.scope = previous
+        })
+      } catch (rollbackError) {
+        console.error("[session-waterline] failed to roll back the scope", rollbackError)
+      }
       return false
     }
   }
@@ -418,8 +454,9 @@ type WaterlineProps = {
 function Waterline(props: WaterlineProps) {
   const context = props.context
 
-  // Effective settings: re-normalized on every read so hand-edited/legacy storage stays safe.
+  // Effective settings and scope: re-normalized on every read so hand-edited/legacy storage stays safe.
   const effectiveSettings = createMemo<WaterlineSettings>(() => normalizeSettings({ ...props.settings }))
+  const effectiveScope = createMemo<WaterlineScope>(() => normalizeScope(props.view.scope))
 
   // Component-owned reactive state.
   const [sessions, setSessions] = createSignal<RootSession[]>([])
@@ -766,7 +803,7 @@ function Waterline(props: WaterlineProps) {
       pinnedIDs: pinnedIDs(),
       currentSessionID: props.sessionID,
       currentSession: currentSession(),
-      scope: props.view.scope,
+      scope: effectiveScope(),
       expanded: props.view.expanded,
       unpinnedLimit: effectiveSettings().unpinnedLimit,
       // Reactive read: `data.session.status` updates the running flag in place.
@@ -814,27 +851,54 @@ function Waterline(props: WaterlineProps) {
   // ── callbacks ───────────────────────────────────────────────────────────────
 
   function toggleCollapsed(): void {
+    const previous = props.view.collapsed
+    const next = !previous
     void props
       .updateView((draft) => {
-        draft.collapsed = !draft.collapsed
+        draft.collapsed = next
       })
-      .catch((viewError) => console.error("[session-waterline] failed to save the collapsed state", viewError))
+      .catch((viewError) => {
+        console.error("[session-waterline] failed to save the collapsed state", viewError)
+        void props
+          .updateView((draft) => {
+            if (draft.collapsed === next) draft.collapsed = previous
+          })
+          .catch((rollbackError) => console.error("[session-waterline] failed to roll back the collapsed state", rollbackError))
+      })
   }
 
   function toggleScope(): void {
+    const previous = effectiveScope()
+    const next: WaterlineScope = previous === "all" ? "project" : "all"
     void props
       .updateView((draft) => {
-        draft.scope = draft.scope === "all" ? "project" : "all"
+        draft.scope = next
       })
-      .catch((viewError) => console.error("[session-waterline] failed to save the scope", viewError))
+      .catch((viewError) => {
+        console.error("[session-waterline] failed to save the scope", viewError)
+        void props
+          .updateView((draft) => {
+            if (normalizeScope(draft.scope) === next) draft.scope = previous
+          })
+          .catch((rollbackError) => console.error("[session-waterline] failed to roll back the scope", rollbackError))
+      })
   }
 
   function toggleExpanded(): void {
+    const previous = props.view.expanded
+    const next = !previous
     void props
       .updateView((draft) => {
-        draft.expanded = !draft.expanded
+        draft.expanded = next
       })
-      .catch((viewError) => console.error("[session-waterline] failed to save the expanded state", viewError))
+      .catch((viewError) => {
+        console.error("[session-waterline] failed to save the expanded state", viewError)
+        void props
+          .updateView((draft) => {
+            if (draft.expanded === next) draft.expanded = previous
+          })
+          .catch((rollbackError) => console.error("[session-waterline] failed to roll back the expanded state", rollbackError))
+      })
   }
 
   function togglePin(sessionID: string): void {
@@ -898,12 +962,12 @@ function Waterline(props: WaterlineProps) {
       totalCount={viewModel().totalCount}
       pinnedCount={viewModel().pinnedCount}
       hiddenCount={viewModel().hiddenCount}
-      scope={props.view.scope}
+      canCollapse={viewModel().collapsible}
+      scope={effectiveScope()}
       collapsed={props.view.collapsed}
       expanded={props.view.expanded}
       loading={loading()}
       error={error()}
-      unpinnedLimit={settings().unpinnedLimit}
       warnPercent={settings().warnPercent}
       dangerPercent={settings().dangerPercent}
       barCells={settings().barCells}

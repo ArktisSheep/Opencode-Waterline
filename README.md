@@ -6,17 +6,18 @@ The panel is rendered at the end of the sidebar content area (`sidebar.content`)
 
 ## Features
 
-- **Native-identical waterline metric**: same formula as the native sidebar `contextUsage`:
+- **Native-identical waterline metric**: same formula as the native sidebar `contextUsage` / `lastAssistantWithUsage`:
   - `tokens = input + output + reasoning + cache.read + cache.write` of the newest assistant message with `tokens` defined;
-  - that message must come after the latest completed compaction and before the revert boundary (exclusive);
+  - that message must come after the latest completed compaction and before the revert boundary (exclusive, matched by message id);
   - `percent = Math.round(tokens / model.limit.context * 100)` (not clamped), resolved by the assistant message's model `providerID` + `id` from the per-directory model list;
-  - a newer streaming assistant without `tokens` is skipped (falls back to the previous assistant with tokens); tokens `<= 0` or a completed compaction newer than the assistant yields no water; an unresolvable revert boundary shows no water instead of pre-revert data.
-- **Ranking & pinning**: sessions with water data receive a 1-based `#N` rank (percent descending, ties by `time.updated` descending, then id); pinned (`★`) sessions are always listed first and keep their rank; sessions without water (`—`) are unranked and sorted after ranked rows. Pinned sessions missing from the fetched root-session list (newest 100 by default) are fetched individually.
-- **Scopes**: `Project` (default; matches `projectID`, falling back to `location.directory`) and `All` (root sessions across all projects; the server query filters with `parentID=null`). The header chip toggles the current scope and is persisted.
-- **Display limits**: by default all pinned rows plus the first 8 unpinned rows are shown, with a footer `Show all (+N)` to expand and `Collapse` to fold back. The currently viewed session always stays visible even if it falls outside the limit.
+  - messages are scanned newest→older from `message.list` mixed pages (30 per page, cursor-paged until the first decisive message or the end of history, no fixed page cap); message order — not timestamps — decides compaction/boundary ordering, so equal timestamps resolve exactly like the native chronological list;
+  - a newer streaming assistant without `tokens` is skipped (falls back to the previous assistant with tokens); tokens `<= 0` yields no water (no fallback to older steps); a completed compaction encountered first yields no water; an unresolvable revert boundary (never found) yields no water instead of pre-revert data.
+- **Ranking & pinning**: sessions with water data receive a 1-based `#N` rank (percent descending, ties by `time.updated` descending, then id); pinned (`★`) sessions are always listed first and keep their rank; sessions without water (`—`) are unranked and sorted after ranked rows. Pinned sessions missing from the fetched root-session list (newest 100 by default) are fetched individually. The list query sends `parentID: null` and `archived: false` so the server returns root, non-archived sessions only (the local root/archived filter is kept as well).
+- **Scopes**: `Project` (default; matches `projectID`, falling back to `location.directory`) and `All` (root sessions across all projects). The header chip toggles the current scope and is persisted. Hand-edited invalid scope values are normalized to `project` consistently in filtering and in the chip.
+- **Display limits**: by default all pinned rows plus the first 8 unpinned rows are shown, with a footer `Show all (+N)` to expand and `Collapse` to fold back. `Collapse` is shown only when collapsing would actually hide at least one unpinned row (keeping the current session visible beyond the limit is not counted as hidden). The currently viewed session always stays visible even if it falls outside the limit.
 - **Configurable display**: `barCells` (1–12) controls the compact water-bar width; color thresholds default to yellow at `>= 30%` and red at `>= 40%` (otherwise green; no data is muted).
 - **Live updates**: listens to host events — `session.step.started` / `session.step.ended` / `session.step.failed` (updates water immediately from the step tokens and step model), `session.compaction.ended` (clears water until the next assistant step), `session.created` / `session.renamed` / `session.deleted` / `session.archived` / `session.unarchived` / `session.moved` / `session.model.selected` / `session.revert.staged` / `session.revert.cleared` / `session.revert.committed` / `session.usage.updated`, plus a fallback polling timer that refreshes the session list (default 30 s, configurable). Running status comes from `data.session.status`.
-- **Persistence**: view, pins and settings are stored in the host plugin storage (`plugin.session-waterline.view`, `plugin.session-waterline.pins`, `plugin.session-waterline.preferences`), surviving restarts and syncing across multiple TUI instances. Failed pin writes roll back; other failed writes log an error (settings writes also show a toast).
+- **Persistence & rollback**: view, pins and settings are stored in the host plugin storage (`plugin.session-waterline.view`, `plugin.session-waterline.pins`, `plugin.session-waterline.preferences`), surviving restarts and syncing across multiple TUI instances. Failed writes roll back the in-memory store (pins, settings, scope and collapsed/expanded toggles roll back only fields that still hold the failed value) and log errors; settings/scope failures also show a toast.
 - **Interaction**: click the header to collapse/expand the panel, click the `Project`/`All` chip to switch scope, click `★/☆` to pin/unpin, click a session title to navigate to that session. Wheel and drag gestures do not trigger clicks.
 
 ## Installation
@@ -50,7 +51,7 @@ Requirements: **OpenCode `>=2.2.6 <3`** (V2 TUI plugin API). The plugin has no r
 - **Header**: `▼ Waterline · N` — click to collapse/expand the panel (`▶` when collapsed); `N` is the number of sessions in the current scope (shown when ready or empty). The right-hand chip shows `Project` or `All` and toggles the scope on click.
 - **Rows**: `★/☆` pin toggle, `#N` global rank (blank when unranked), session title (bold for the current session; click to open it), compact water bar (`█` filled / `░` empty cells), and percentage (`—` when there is no water data).
 - **Sections**: `Pinned` and `Ranking` headings appear when both pinned and unpinned rows are visible.
-- **Footer**: `Show all (+N)` appears when unpinned rows are hidden (N = hidden unpinned rows); `Collapse` appears when expanded and there are more unpinned rows than the limit.
+- **Footer**: `Show all (+N)` appears when unpinned rows are hidden (N = hidden unpinned rows); `Collapse` appears when expanded and collapsing would actually hide at least one unpinned row.
 - **Colors**: `percent >= dangerPercent` red, `percent >= warnPercent` yellow, otherwise green; rows without water are muted/faint.
 - **States**: `Loading…` (empty panel during the initial load), `No sessions` (empty scope), and a single red line `Failed to load: …` on refresh errors (plus `Refresh failed: …` details).
 - **Initial load**: fetches up to `maxSessions` root sessions (default 100), then loads water for them with 6 concurrent workers and per-directory model-limit caching. Rows render as soon as the list arrives and fill in as water data resolves; one failed session does not affect the others.
@@ -58,10 +59,12 @@ Requirements: **OpenCode `>=2.2.6 <3`** (V2 TUI plugin API). The plugin has no r
 ### Waterline semantics
 
 - The water value uses the assistant message step `tokens`, **not** the session's lifetime `SessionInfo.tokens`.
-- Subagent child sessions are excluded (server query `parentID=null` plus a local root-session check) and archived sessions are not shown. A pinned session that is archived or deleted is hidden; deleting a session also removes its stored pin id.
+- Subagent child sessions are excluded (server query `parentID=null` plus a local root-session check) and archived sessions are excluded server-side (`archived: false`) with a local archived check as well. A pinned session that is archived or deleted is hidden; deleting a session also removes its stored pin id.
+- Water is scanned from newest-first mixed message pages (`message.list` with `limit: 30`, no `type` filter, `order: "desc"` on the first page and cursor-only on subsequent pages). Scanning stops at the first decisive message (assistant with tokens, completed compaction, or `tokens <= 0`); cursor paging has cycle protection and continues until a decisive message is found or history ends.
 - Ranking is computed among the sessions in the current scope that have a percentage.
+- Model limits are resolved per session directory via the host model store → `model.sync` → `client.model.list` and cached: non-empty results permanently, successfully resolved empty lists for 30 seconds (so they can recover later), and total failures are not cached (retried on the next lookup).
 - If the model limit is unknown (missing model or directory, or the model list is unavailable), the session keeps its token count internally but has no percentage, is unranked, and displays `—`.
-- If a session is in revert state but the boundary message cannot be read, no water is shown rather than falling back to pre-revert data.
+- If a session is in revert state but the boundary message is never found, no water is shown rather than falling back to pre-revert data.
 
 ## Settings
 
@@ -82,7 +85,8 @@ The dialog is a loop menu: pick a setting, enter a value (or pick an option), an
 
 - Numeric inputs accept strict integers only; out-of-range, non-integer, or empty input is rejected with an error toast.
 - Cross-validation: `warnPercent` must stay strictly below `dangerPercent`, and `dangerPercent` strictly above `warnPercent`.
-- Hand-edited or corrupted storage files are tolerated: values are re-normalized on every read (rounded and clamped into range, invalid values fall back to defaults, and `warnPercent >= dangerPercent` resets both to `30` / `40`).
+- Hand-edited or corrupted storage files are tolerated: values are re-normalized on every read (rounded and clamped into range, invalid values fall back to defaults, and `warnPercent >= dangerPercent` resets both to `30` / `40`). Invalid stored scope values behave and display as `project`.
+- If persisting an edit fails, the in-memory store is rolled back for fields that still hold the failed value (and an error is logged/toasted), so the panel stays consistent with the saved state.
 
 ### Initial options via `cli.json`
 
@@ -117,8 +121,8 @@ The host persists the plugin's stores as `plugin.session-waterline.preferences.j
 
 - Target: OpenCode `>=2.2.6 <3`, V2 TUI plugin API (export `./tui` pointing at `./src/tui.tsx`; the host transpiles TS/TSX directly, no build step).
 - The plugin is TUI-only: it reads session/message/model data through the host client and never modifies server data; it only writes its own storage keys.
-- Model lists are fetched per session directory (host model store → `model.sync` → `client.model.list`) and cached per directory for the plugin's lifetime. Failed directories are not cached so they are retried later.
-- Revert boundaries and message paging are bounded: if the history since the last revert exceeds the page budget, no water is shown rather than showing post-revert data.
+- Message-list cursor paging has a server constraint: `cursor` cannot be combined with `order` (the cursor already encodes order/direction). The plugin therefore sends `order: "desc"` only on the first page and sends only `cursor` on later pages.
+- While scanning newest→older, paging continues until the first decisive message or the end of history (cursor cycles are detected and stop the scan). If a session's revert boundary is missing from history, the scan walks to the end and shows no water.
 - The plugin is written in TypeScript/SolidJS for the OpenTUI host renderer and uses the host theme tokens (`theme.text.*`, `theme.background.raised.*`).
 
 ## Development & testing
@@ -128,25 +132,26 @@ Development requires Node.js 22+ and npm. The dev dependencies are only for loca
 ```bash
 npm install          # installs TypeScript + type packages (dev only)
 npm run typecheck    # tsc --noEmit -p tsconfig.json
-npm test             # compiles src/logic.ts + tests/logic.test.ts to a temp dir and runs 47 node --test cases
+npm test             # compiles src/data.ts, src/logic.ts and the tests to a temp dir and runs 60 node --test cases
 npm run test:smoke   # optional: read-only live API smoke check, requires the `opencode` CLI
 ```
 
 - `npm install` is **not** needed to use the plugin. Do not keep `node_modules` inside the directory you load from `cli.json`; run development commands from a separate copy/checkout, or delete `node_modules` before loading the directory as a plugin.
-- `npm test` writes its compiled output under the OS temp directory (`<tmp>/waterline-test-build` by default) and never inside the repository. Environment overrides: `WATERLINE_NODE_MODULES`, `WATERLINE_TSC`, `WATERLINE_TEST_BUILD`.
-- `npm run test:smoke` runs `node tests/api-smoke.mjs`, which calls the running OpenCode service via the `opencode` CLI (`opencode api`, GET endpoints only) and prints statistics plus the top waterline rows. Set `OPENCODE_BIN` to point at a specific `opencode` binary; the CLI must be connected to a running service.
-- The logic tests are dependency-free pure-function tests (`tests/logic.test.ts`); `src/logic.ts` contains the water math, session ranking/row building, and settings normalization.
+- `npm test` runs 60 tests (55 pure-logic cases in `tests/logic.test.ts` + 5 data-layer mock cases in `tests/data.test.ts`). It writes compiled output under the OS temp directory (`<tmp>/waterline-test-build` by default) and never inside the repository. The compile helper appends `.js` to extensionless relative imports in the emitted JavaScript because Node ESM requires explicit extensions. Environment overrides: `WATERLINE_NODE_MODULES`, `WATERLINE_TSC`, `WATERLINE_TEST_BUILD`.
+- `npm run test:smoke` runs `node tests/api-smoke.mjs`, which calls the running OpenCode service via the `opencode` CLI (`opencode api`, GET endpoints only). It mirrors the data layer's mixed-message newest→older scan (page size 30, cursor-only paging without `order`, archived filtered out) and prints statistics plus the top waterline rows. Set `OPENCODE_BIN` to point at a specific `opencode` binary; the CLI must be connected to a running service.
+- `src/logic.ts` contains the water math (including the newest-first mixed-message scan and settings/scope normalization), session ranking/row building, and the concurrency pool. `tests/data.test.ts` exercises `fetchRootSessions`, `fetchWater` paging and the model-limit cache with mocked clients.
 
 ### Project layout
 
 | Path | Description |
 | --- | --- |
 | `src/tui.tsx` | Plugin entry (`Plugin.define`), settings/view/pins stores, settings dialog and commands, slot registration on `sidebar.content`, Solid state, event handling, polling, and the sidebar panel wrapper |
-| `src/WaterlinePanel.tsx` | Presentational Solid component (no data fetching; consumes `unpinnedLimit`, `warnPercent`, `dangerPercent`, `barCells`) |
-| `src/data.ts` | Session/message/model data access, per-directory model-limit cache, water calculation orchestration |
-| `src/logic.ts` | Pure functions: token summation, water selection, ranking/pinning/limits, concurrency pool, `DEFAULT_SETTINGS` / `normalizeSettings` |
+| `src/WaterlinePanel.tsx` | Presentational Solid component (no data fetching; consumes `canCollapse`, `warnPercent`, `dangerPercent`, `barCells`) |
+| `src/data.ts` | Session/message/model data access, per-directory model-limit cache (30 s TTL for resolved empty lists), newest-first mixed-message water scan |
+| `src/logic.ts` | Pure functions: token summation, usage scan, water selection, ranking/pinning/limits/collapsible, `normalizeScope`, `DEFAULT_SETTINGS` / `normalizeSettings`, concurrency pool |
 | `src/types.ts` | Shared types (`WaterlineSettings`, `WaterlineRow`, `WaterlinePanelProps`, …) |
-| `tests/logic.test.ts` | Unit tests for the pure logic |
+| `tests/logic.test.ts` | Unit tests for the pure logic (55 cases) |
+| `tests/data.test.ts` | Data-layer mock tests (5 cases) |
 | `tests/run.mjs`, `tests/compile.mjs` | Test runner and TypeScript compile helper |
 | `tests/api-smoke.mjs` | Optional read-only live API smoke check |
 

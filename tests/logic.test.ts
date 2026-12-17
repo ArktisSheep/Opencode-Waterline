@@ -15,11 +15,14 @@ import {
   mapWithConcurrency,
   matchesScope,
   missingPinnedIDs,
+  normalizeScope,
   normalizeSettings,
   parseIntegerInput,
   percentFromLimit,
   pickLastAssistantWithUsage,
+  scanUsagePage,
   selectLatestUsage,
+  startUsageScan,
   type ModelLimitLike,
   type SessionLike,
   type TokenCounts,
@@ -322,6 +325,109 @@ test("computeWaterFromLatest respects boundaryCreatedAt for both assistants and 
     }),
     undefined,
   )
+})
+
+// ── desc mixed-message usage scan (newest-first pages) ───────────────────────
+
+test("scanUsagePage picks the newest assistant with tokens and skips streaming/failed messages", () => {
+  const messages: WaterMessageLike[] = [
+    { id: "u1", type: "user", time: { created: 400 } },
+    assistant("stream", 300, undefined),
+    assistant("a1", 200, tok(42), { providerID: "p", id: "m" }),
+    assistant("a0", 100, tok(99)),
+  ]
+  let state = startUsageScan()
+  state = scanUsagePage(state, messages)
+  assert.equal(state.done, true)
+  assert.deepEqual(state.usage, { tokens: 42, model: { providerID: "p", id: "m" }, created: 200 })
+  assert.equal(state.boundarySeen, true)
+})
+
+test("scanUsagePage stops with no water when a completed compaction comes first", () => {
+  const beforeCompaction: WaterMessageLike[] = [
+    compaction("c1", 300, "completed"),
+    assistant("a1", 200, tok(500)),
+  ]
+  const decided = scanUsagePage(startUsageScan(), beforeCompaction)
+  assert.equal(decided.done, true)
+  assert.equal(decided.usage, undefined)
+  assert.equal(decided.boundarySeen, true)
+
+  // Running/failed compactions are ignored; an assistant after an older compaction is valid.
+  const afterCompaction: WaterMessageLike[] = [
+    compaction("c-failed", 500, "failed"),
+    compaction("c-running", 450, "running"),
+    assistant("a2", 400, tok(200)),
+    compaction("c0", 100, "completed"),
+  ]
+  const usage = scanUsagePage(startUsageScan(), afterCompaction)
+  assert.equal(usage.done, true)
+  assert.deepEqual(usage.usage, { tokens: 200, created: 400 })
+})
+
+test("scanUsagePage resolves equal timestamps by message order, not timestamps", () => {
+  const compactionFirst = scanUsagePage(startUsageScan(), [
+    compaction("c1", 100, "completed"),
+    assistant("a1", 100, tok(100)),
+  ])
+  assert.equal(compactionFirst.done, true)
+  assert.equal(compactionFirst.usage, undefined)
+
+  const assistantFirst = scanUsagePage(startUsageScan(), [
+    assistant("a2", 100, tok(100)),
+    compaction("c1", 100, "completed"),
+  ])
+  assert.equal(assistantFirst.done, true)
+  assert.deepEqual(assistantFirst.usage, { tokens: 100, created: 100 })
+})
+
+test("scanUsagePage tokens <= 0 decides no water (does not fall back to older assistants)", () => {
+  const state = scanUsagePage(startUsageScan(), [
+    assistant("a-zero", 200, { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }),
+    assistant("a-old", 100, tok(900)),
+  ])
+  assert.equal(state.done, true)
+  assert.equal(state.usage, undefined)
+})
+
+test("scanUsagePage skips the revert boundary and everything newer than it", () => {
+  const state = scanUsagePage(startUsageScan("boundary"), [
+    assistant("a-after", 300, tok(900)),
+    compaction("c-after", 250, "completed"),
+    { id: "boundary", type: "user", time: { created: 200 } },
+    assistant("a-before", 100, tok(600)),
+    assistant("a-older", 50, tok(300)),
+  ])
+  assert.equal(state.boundarySeen, true)
+  assert.equal(state.done, true)
+  assert.deepEqual(state.usage, { tokens: 600, created: 100 })
+
+  // A completed compaction between the boundary and the candidate blocks the water.
+  const blocked = scanUsagePage(startUsageScan("boundary"), [
+    { id: "boundary", type: "user" },
+    compaction("c1", 150, "completed"),
+    assistant("a-before", 100, tok(600)),
+  ])
+  assert.equal(blocked.done, true)
+  assert.equal(blocked.usage, undefined)
+})
+
+test("scanUsagePage is stateful across pages and unresolved boundaries yield no water", () => {
+  let state = startUsageScan("boundary")
+  state = scanUsagePage(state, [assistant("a-after", 300, tok(900)), { id: "x", type: "user" }])
+  assert.equal(state.boundarySeen, false)
+  assert.equal(state.done, false)
+  // Stopping early without seeing the boundary must not resolve water.
+  assert.equal(state.usage, undefined)
+
+  state = scanUsagePage(state, [{ id: "boundary", type: "user" }, assistant("a-before", 100, tok(600))])
+  assert.equal(state.boundarySeen, true)
+  assert.equal(state.done, true)
+  assert.deepEqual(state.usage, { tokens: 600, created: 100 })
+
+  // Extra pages are ignored once decided.
+  const unchanged = scanUsagePage(state, [assistant("new", 999, tok(1))])
+  assert.equal(unchanged, state)
 })
 
 // ── session helpers ──────────────────────────────────────────────────────────
@@ -696,9 +802,48 @@ test("buildRows: running callback is forwarded per row", () => {
   )
 })
 
+test("buildRows: collapsible is false when the only row past the limit is the preserved current session", () => {
+  const sessions = Array.from({ length: 9 }, (_, index) => session(`u${index + 1}`, 100 - index))
+  const waterMap = new Map<string, WaterValue>(sessions.map((s, index) => [s.id, water(100 - index)]))
+  const onlyCurrentExtra = buildRows({
+    sessions,
+    water: waterMap,
+    pinnedIDs: [],
+    currentSessionID: "u9",
+    scope: "all",
+    expanded: true,
+  })
+  assert.equal(onlyCurrentExtra.rows.length, 9) // top 8 + current; collapsing shows the same rows
+  assert.equal(onlyCurrentExtra.hiddenCount, 0)
+  assert.equal(onlyCurrentExtra.collapsible, false)
+
+  const withMoreHidden = buildRows({
+    sessions: [...sessions, session("u10", 1)],
+    water: new Map([...waterMap, ["u10", water(1)]]),
+    pinnedIDs: [],
+    currentSessionID: "u10",
+    scope: "all",
+    expanded: true,
+  })
+  assert.equal(withMoreHidden.rows.length, 10)
+  assert.equal(withMoreHidden.collapsible, true)
+
+  const collapsed = buildRows({
+    sessions: [...sessions, session("u10", 1)],
+    water: new Map([...waterMap, ["u10", water(1)]]),
+    pinnedIDs: [],
+    currentSessionID: "u10",
+    scope: "all",
+    expanded: false,
+  })
+  assert.equal(collapsed.rows.length, 9) // top 8 + current u10; u9 is hidden
+  assert.equal(collapsed.hiddenCount, 1)
+  assert.equal(collapsed.collapsible, true)
+})
+
 test("buildRows: empty input yields an empty result", () => {
   const result = buildRows({ sessions: [], water: new Map(), pinnedIDs: ["x"], scope: "all", expanded: false })
-  assert.deepEqual(result, { rows: [], totalCount: 0, pinnedCount: 0, hiddenCount: 0 })
+  assert.deepEqual(result, { rows: [], totalCount: 0, pinnedCount: 0, hiddenCount: 0, collapsible: false })
 })
 
 // ── async helper ─────────────────────────────────────────────────────────────
@@ -775,6 +920,16 @@ test("normalizeSettings keeps a valid full custom object unchanged", () => {
     pollIntervalMs: 15000,
   }
   assert.deepEqual(normalizeSettings(custom), custom)
+})
+
+test("normalizeScope accepts only all/project (trimmed, case-insensitive) and defaults to project", () => {
+  assert.equal(normalizeScope("all"), "all")
+  assert.equal(normalizeScope(" ALL "), "all")
+  assert.equal(normalizeScope("Project"), "project")
+  assert.equal(normalizeScope(" other "), "project")
+  assert.equal(normalizeScope(123), "project")
+  assert.equal(normalizeScope(null), "project")
+  assert.equal(normalizeScope(undefined), "project")
 })
 
 test("normalizeSettings parses loose numeric strings, rounds decimals and trims defaultScope", () => {
