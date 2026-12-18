@@ -27,7 +27,7 @@ Requirements: **OpenCode `>=2.2.6 <3`** (V2 TUI plugin API). The plugin has no r
 1. Clone the repository somewhere stable, for example:
 
    ```bash
-   git clone <repository-url> "$HOME/opencode-plugins/opencode-session-waterline"
+   git clone https://github.com/ArktisSheep/Opencode-Waterline.git "$HOME/opencode-plugins/opencode-session-waterline"
    ```
 
 2. Add the plugin directory's **absolute path** to `plugins` in `~/.config/opencode-v2/opencode/cli.json`:

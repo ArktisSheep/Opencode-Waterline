@@ -4,6 +4,12 @@
   "description": "OpenCode TUI plugin: a session context-window waterline leaderboard in the session sidebar, with pinning, scope switching, expand/collapse, color thresholds and a settings command.",
   "type": "module",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ArktisSheep/Opencode-Waterline.git"
+  },
+  "homepage": "https://github.com/ArktisSheep/Opencode-Waterline#readme",
+  "bugs": "https://github.com/ArktisSheep/Opencode-Waterline/issues",
   "exports": {
     "./tui": "./src/tui.tsx"
   },
